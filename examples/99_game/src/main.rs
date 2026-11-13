@@ -411,8 +411,18 @@ unsafe fn umain() {
     struct RenderStageUniform {
         view_mat: Mat4x4<f32>,
         proj_mat: Mat4x4<f32>,
-        light_dir: Vec3<f32>,
-        ambient_light: f32,
+        light_view_proj_mat: Mat4x4<f32>,
+        light_view_proj_mat2: Mat4x4<f32>,
+        light_dir: [f32; 4],
+        light_dir2: [f32; 4],
+    }
+
+    #[allow(dead_code)]
+    #[derive(Clone, Debug, Copy)]
+    #[repr(C)]
+    struct ShadowStageUniform {
+        view_mat: Mat4x4<f32>,
+        proj_mat: Mat4x4<f32>,
     }
 
     #[allow(dead_code)]
@@ -421,6 +431,7 @@ unsafe fn umain() {
     struct AnimatedObjectUniform {
         model_mat: Mat4x4<f32>,
         skeleton: [Mat4x4<f32>; SKELETON_SIZE], //. Hard-coded max bone count for now
+        is_light: u32,
     }
 
     #[allow(dead_code)]
@@ -546,7 +557,7 @@ unsafe fn umain() {
     }
 
     #[rustfmt::skip]
-    let cube_mesh = {
+    let (cube_mesh, inverse_cube_mesh) = {
         let vertices = vec![
             AnimatedVertex { pos: [-1.0, -1.0, -1.0, 1.0], normal: [ 0.0, -1.0,  0.0, 1.0], color: [1.0, 0.0, 0.0, 1.0], bones: [0, 0, 0, 0], bone_weights: [1.0, 0.0, 0.0, 0.0] },
             AnimatedVertex { pos: [ 1.0, -1.0, -1.0, 1.0], normal: [ 0.0, -1.0,  0.0, 1.0], color: [1.0, 0.0, 0.0, 1.0], bones: [0, 0, 0, 0], bone_weights: [1.0, 0.0, 0.0, 0.0] }, //. DOWN (LEFT/BACK)
@@ -585,8 +596,8 @@ unsafe fn umain() {
             AnimatedVertex { pos: [ 1.0,  1.0,  1.0, 1.0], normal: [ 0.0,  0.0,  1.0, 1.0], color: [1.0, 0.0, 1.0, 1.0], bones: [0, 0, 0, 0], bone_weights: [1.0, 0.0, 0.0, 0.0] }, //. FRONT (RIGHT/DOWN)
             AnimatedVertex { pos: [-1.0, -1.0,  1.0, 1.0], normal: [ 0.0,  0.0,  1.0, 1.0], color: [1.0, 0.0, 1.0, 1.0], bones: [0, 0, 0, 0], bone_weights: [1.0, 0.0, 0.0, 0.0] },
         ];
-        let indices = (0..vertices.len() as u32).collect();
-        Mesh::<AnimatedVertex> {vertices, indices}
+        let indices: Vec<u32> = (0..vertices.len() as u32).collect();
+        (Mesh::<AnimatedVertex> {vertices: vertices.clone(), indices: indices.clone()}, Mesh::<AnimatedVertex> {vertices: vertices.into_iter().rev().map(|v| AnimatedVertex{ pos: v.pos , normal: [-v.normal[0], -v.normal[1], -v.normal[2], 1.0], color: v.color, bones: v.bones, bone_weights: v.bone_weights }).collect(), indices})
     };
 
     #[rustfmt::skip]
@@ -621,6 +632,150 @@ unsafe fn umain() {
 
     //# Set up renderer
     let mut renderer = Renderer::<AnimatedVertex>::new(&window, window_width, window_height);
+
+    let shadow_texture = renderer.register_image(RedHotImageCreateInfo {
+        //. Create an image to store the shadow map
+        size: ImageSize::Fixed(4096, 4096),
+        format: vk::Format::D32_SFLOAT,                                                      //. That consists of depth? f32's
+        usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED, //. Which will be used as a depth stencil, and then as a sampled texture
+        memory_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,                                 //. Which will only be on the GPU
+        image_aspect_mask: vk::ImageAspectFlags::DEPTH,
+    });
+    let shadow_stage = renderer.register_stage(
+        "Shadow".to_owned(),
+        include_shader!("shadow.vert"),
+        include_shader!("shadow.frag"),
+        vk::PipelineRasterizationStateCreateInfo {
+            cull_mode: vk::CullModeFlags::FRONT,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            line_width: 1.0,
+            polygon_mode: vk::PolygonMode::FILL,
+            ..Default::default()
+        },
+        vk::PipelineDepthStencilStateCreateInfo {
+            depth_test_enable: 1,
+            depth_write_enable: 1,
+            depth_compare_op: vk::CompareOp::LESS,
+            front: vk::StencilOpState { fail_op: vk::StencilOp::KEEP, pass_op: vk::StencilOp::KEEP, depth_fail_op: vk::StencilOp::KEEP, compare_op: vk::CompareOp::ALWAYS, ..Default::default() },
+            back: vk::StencilOpState { fail_op: vk::StencilOp::KEEP, pass_op: vk::StencilOp::KEEP, depth_fail_op: vk::StencilOp::KEEP, compare_op: vk::CompareOp::ALWAYS, ..Default::default() },
+            max_depth_bounds: 1.0,
+            ..Default::default()
+        },
+        *vk::PipelineColorBlendStateCreateInfo::builder().attachments(&[]),
+        [
+            vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32A32_SFLOAT, offset: 0 as u32 },
+            vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32G32B32A32_SFLOAT, offset: 4 * 32 / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R32G32B32A32_SFLOAT, offset: 8 * 32 / 8 as u32 },
+            //
+            // vk::VertexInputAttributeDescription { location: 3, binding: 0, format: vk::Format::R8G8B8A8_UINT, offset: 12 * 32 / 8 as u32 }, //. this doesn't work
+            vk::VertexInputAttributeDescription { location: 3, binding: 0, format: vk::Format::R8_UINT, offset: (12 * 32 + 0 * 8) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 4, binding: 0, format: vk::Format::R8_UINT, offset: (12 * 32 + 1 * 8) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 5, binding: 0, format: vk::Format::R8_UINT, offset: (12 * 32 + 2 * 8) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 6, binding: 0, format: vk::Format::R8_UINT, offset: (12 * 32 + 3 * 8) / 8 as u32 },
+            //
+            // vk::VertexInputAttributeDescription { location:  7, binding: 0, format: vk::Format::R32G32B32A32_SFLOAT, offset: (12 * 32 + 4 * 8) / 8 as u32 }, //. this only works for exactly 4, and then the shader has to specify vec4, instead of float[4]
+            vk::VertexInputAttributeDescription { location: 7, binding: 0, format: vk::Format::R32_SFLOAT, offset: (12 * 32 + 4 * 8 + 0 * 32) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 8, binding: 0, format: vk::Format::R32_SFLOAT, offset: (12 * 32 + 4 * 8 + 1 * 32) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 9, binding: 0, format: vk::Format::R32_SFLOAT, offset: (12 * 32 + 4 * 8 + 2 * 32) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 10, binding: 0, format: vk::Format::R32_SFLOAT, offset: (12 * 32 + 4 * 8 + 3 * 32) / 8 as u32 },
+        ],
+        vec![red_hot::renderer::RedHotStageImage::Image(shadow_texture)],
+        &[vk::AttachmentDescription {
+            format: vk::Format::D32_SFLOAT,
+            samples: vk::SampleCountFlags::TYPE_1,
+            load_op: vk::AttachmentLoadOp::CLEAR,
+            store_op: vk::AttachmentStoreOp::STORE,
+            initial_layout: vk::ImageLayout::UNDEFINED,
+            final_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ..Default::default()
+        }],
+        [vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } }],
+        &[(*vk::SubpassDescription::builder()
+            .depth_stencil_attachment(&vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL })
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS))],
+        &[vk::SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: vk::SUBPASS_EXTERNAL,
+            src_stage_mask: vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            src_access_mask: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_stage_mask: vk::PipelineStageFlags::FRAGMENT_SHADER,
+            dst_access_mask: vk::AccessFlags::SHADER_READ,
+            ..Default::default()
+        }],
+        &[],
+    );
+
+    let shadow_texture2 = renderer.register_image(RedHotImageCreateInfo {
+        //. Create an image to store the shadow map
+        size: ImageSize::Fixed(4096, 4096),
+        format: vk::Format::D32_SFLOAT,                                                      //. That consists of depth? f32's
+        usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED, //. Which will be used as a depth stencil, and then as a sampled texture
+        memory_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,                                 //. Which will only be on the GPU
+        image_aspect_mask: vk::ImageAspectFlags::DEPTH,
+    });
+    let shadow_stage2 = renderer.register_stage(
+        "Shadow".to_owned(),
+        include_shader!("shadow.vert"),
+        include_shader!("shadow.frag"),
+        vk::PipelineRasterizationStateCreateInfo {
+            cull_mode: vk::CullModeFlags::FRONT,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            line_width: 1.0,
+            polygon_mode: vk::PolygonMode::FILL,
+            ..Default::default()
+        },
+        vk::PipelineDepthStencilStateCreateInfo {
+            depth_test_enable: 1,
+            depth_write_enable: 1,
+            depth_compare_op: vk::CompareOp::LESS,
+            front: vk::StencilOpState { fail_op: vk::StencilOp::KEEP, pass_op: vk::StencilOp::KEEP, depth_fail_op: vk::StencilOp::KEEP, compare_op: vk::CompareOp::ALWAYS, ..Default::default() },
+            back: vk::StencilOpState { fail_op: vk::StencilOp::KEEP, pass_op: vk::StencilOp::KEEP, depth_fail_op: vk::StencilOp::KEEP, compare_op: vk::CompareOp::ALWAYS, ..Default::default() },
+            max_depth_bounds: 1.0,
+            ..Default::default()
+        },
+        *vk::PipelineColorBlendStateCreateInfo::builder().attachments(&[]),
+        [
+            vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32A32_SFLOAT, offset: 0 as u32 },
+            vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32G32B32A32_SFLOAT, offset: 4 * 32 / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R32G32B32A32_SFLOAT, offset: 8 * 32 / 8 as u32 },
+            //
+            // vk::VertexInputAttributeDescription { location: 3, binding: 0, format: vk::Format::R8G8B8A8_UINT, offset: 12 * 32 / 8 as u32 }, //. this doesn't work
+            vk::VertexInputAttributeDescription { location: 3, binding: 0, format: vk::Format::R8_UINT, offset: (12 * 32 + 0 * 8) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 4, binding: 0, format: vk::Format::R8_UINT, offset: (12 * 32 + 1 * 8) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 5, binding: 0, format: vk::Format::R8_UINT, offset: (12 * 32 + 2 * 8) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 6, binding: 0, format: vk::Format::R8_UINT, offset: (12 * 32 + 3 * 8) / 8 as u32 },
+            //
+            // vk::VertexInputAttributeDescription { location:  7, binding: 0, format: vk::Format::R32G32B32A32_SFLOAT, offset: (12 * 32 + 4 * 8) / 8 as u32 }, //. this only works for exactly 4, and then the shader has to specify vec4, instead of float[4]
+            vk::VertexInputAttributeDescription { location: 7, binding: 0, format: vk::Format::R32_SFLOAT, offset: (12 * 32 + 4 * 8 + 0 * 32) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 8, binding: 0, format: vk::Format::R32_SFLOAT, offset: (12 * 32 + 4 * 8 + 1 * 32) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 9, binding: 0, format: vk::Format::R32_SFLOAT, offset: (12 * 32 + 4 * 8 + 2 * 32) / 8 as u32 },
+            vk::VertexInputAttributeDescription { location: 10, binding: 0, format: vk::Format::R32_SFLOAT, offset: (12 * 32 + 4 * 8 + 3 * 32) / 8 as u32 },
+        ],
+        vec![red_hot::renderer::RedHotStageImage::Image(shadow_texture2)],
+        &[vk::AttachmentDescription {
+            format: vk::Format::D32_SFLOAT,
+            samples: vk::SampleCountFlags::TYPE_1,
+            load_op: vk::AttachmentLoadOp::CLEAR,
+            store_op: vk::AttachmentStoreOp::STORE,
+            initial_layout: vk::ImageLayout::UNDEFINED,
+            final_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ..Default::default()
+        }],
+        [vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } }],
+        &[(*vk::SubpassDescription::builder()
+            .depth_stencil_attachment(&vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL })
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS))],
+        &[vk::SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: vk::SUBPASS_EXTERNAL,
+            src_stage_mask: vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            src_access_mask: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_stage_mask: vk::PipelineStageFlags::FRAGMENT_SHADER,
+            dst_access_mask: vk::AccessFlags::SHADER_READ,
+            ..Default::default()
+        }],
+        &[],
+    );
 
     let depth_image = renderer.register_image(RedHotImageCreateInfo {
         size: ImageSize::SurfaceSize,
@@ -711,7 +866,26 @@ unsafe fn umain() {
             dst_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
             ..Default::default()
         }],
-        &[],
+        &[
+            (
+                &red_hot::renderer::RedHotStageImage::Image(shadow_texture),
+                *vk::SamplerCreateInfo::builder()
+                    .compare_enable(true)
+                    .compare_op(vk::CompareOp::LESS_OR_EQUAL)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+            ),
+            (
+                &red_hot::renderer::RedHotStageImage::Image(shadow_texture2),
+                *vk::SamplerCreateInfo::builder()
+                    .compare_enable(true)
+                    .compare_op(vk::CompareOp::LESS_OR_EQUAL)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+            ),
+        ],
     );
 
     let debug_stage = renderer.register_stage(
@@ -896,6 +1070,8 @@ unsafe fn umain() {
     let cube_meshi = renderer.register_mesh(cube_mesh);
     // TODO[api]: Ideally the renderer is switched to not be generic over the vertex type and instead associates those to each stage, as the stages now define their own VertexAttributeDescriptions. This would allow us to not use AnimatedVertex with bones and weights for non-animated meshes like this.
     let plane_meshi = renderer.register_mesh(plane_mesh);
+    let inverse_cube_meshi = renderer.register_mesh(inverse_cube_mesh);
+    let room_box = Object { transform: Transform { position: [0.0, -100.0, 0.0].into(), scale: [100.0, 100.0, 100.0].into(), ..Transform::default() }, meshi: inverse_cube_meshi };
 
     //# Load assets from files
     struct AssetManager<'a> {
@@ -971,14 +1147,16 @@ unsafe fn umain() {
         });
     }
 
+    let mut light_box = Object { transform: Transform::default(), meshi: cube_meshi };
+    let mut light_box2 = Object { transform: Transform::default(), meshi: cube_meshi };
+
     let mut last_time;
     let mut current_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let mut t = 0.0;
     let mut dt = 0.01;
     let mut control = 1.0;
     let mut should_close = false;
-    let mut light_dir;
-    let mut light_rotation;
+    let light_proj_matrix = perspective_matrix(TAU / 4.0, 0.1, 200.0);
     let cursor_speed = 0.003;
     let mut cursor = (0.0, 0.0);
     let mut dragging = false;
@@ -1002,13 +1180,13 @@ unsafe fn umain() {
             animation_handler.current_anim_time += dt * control;
         }
 
-        light_rotation = Quaternion::from_axis_rotation(Vec3 { x: 0.0, y: 1.0, z: 0.0 }.normalize(), t * 1.0);
-        light_dir = (Vec3::down())
-            .normalize()
-            .rotate(Quaternion::from_axis_rotation(Vec3 { x: 1.0, y: 0.0, z: 0.0 }.normalize(), 0.3 * PI))
-            .normalize()
-            .rotate(light_rotation)
-            .normalize();
+        light_box.transform.position = Vec3 { x: 50.0 * f32::sin(t * 1.0), y: 50.0 * f32::tan(t * 1.0), z: 50.0 * f32::cos(t * 1.0) };
+        light_box.transform.rotation = Quaternion::from_axis_rotation(Vec3 { x: 1.0, y: 1.0, z: 0.0 }.normalize(), 0.01 * dt) * light_box.transform.rotation;
+        light_box2.transform.position = Vec3 { x: 50.0 * f32::sin(PI + t * 1.0), y: 50.0 * f32::tan(PI + t * 1.0), z: 50.0 * f32::cos(PI + t * 1.0) };
+        light_box2.transform.rotation = Quaternion::from_axis_rotation(Vec3 { x: 1.0, y: 0.0, z: 1.0 }.normalize(), -0.1 * dt) * light_box2.transform.rotation;
+
+        let light_dir = Vec3::forward().rotate(light_box.transform.rotation);
+        let light_dir2 = Vec3::forward().rotate(light_box2.transform.rotation);
 
         cam_pitch = f32::clamp(cam_pitch % TAU, -TAU / 4.0, TAU / 4.0);
         cam_yaw = cam_yaw % TAU;
@@ -1107,17 +1285,56 @@ unsafe fn umain() {
                     //# Render the objects
                     renderer.render_begin(DrawUniform { _dummy: 0.0 });
                     renderer.render_stage(
-                        default_stage,
-                        RenderStageUniform { view_mat: camera_transform.get_inverse_matrix(), proj_mat, light_dir: light_dir, ambient_light: 0.5 },
-                        animated_objects.iter().map(|AnimatedObject { object, animation_handler: _ }| object.meshi).chain(vec![cube_meshi]).collect(),
+                        shadow_stage,
+                        ShadowStageUniform { view_mat: light_box.transform.get_inverse_matrix(), proj_mat: light_proj_matrix },
+                        animated_objects.iter().map(|x| x.object.meshi).collect(),
                         animated_objects
                             .iter()
                             .enumerate()
-                            .map(|(i, AnimatedObject { object, animation_handler: _ })| AnimatedObjectUniform { model_mat: object.transform.get_matrix(), skeleton: skeletons[i] })
-                            .chain(vec![AnimatedObjectUniform {
-                                model_mat: Transform { position: (camera_transform.position + ray_dir), rotation: Quaternion::<f32>::identity(), scale: Vec3::one() * 0.001 }.get_matrix(),
-                                skeleton: vec![Mat4x4::<f32>::unit(); SKELETON_SIZE].try_into().unwrap(),
-                            }])
+                            .map(|(i, AnimatedObject { object, animation_handler: _ })| AnimatedObjectUniform { model_mat: object.transform.get_matrix(), skeleton: skeletons[i], is_light: 0 })
+                            .collect(),
+                    );
+                    renderer.render_stage(
+                        shadow_stage2,
+                        ShadowStageUniform { view_mat: light_box2.transform.get_inverse_matrix(), proj_mat: light_proj_matrix },
+                        animated_objects.iter().map(|x| x.object.meshi).collect(),
+                        animated_objects
+                            .iter()
+                            .enumerate()
+                            .map(|(i, AnimatedObject { object, animation_handler: _ })| AnimatedObjectUniform { model_mat: object.transform.get_matrix(), skeleton: skeletons[i], is_light: 0 })
+                            .collect(),
+                    );
+                    let render_stage_uniform = RenderStageUniform {
+                        view_mat: camera_transform.get_inverse_matrix(),
+                        proj_mat,
+                        light_view_proj_mat: light_proj_matrix * light_box.transform.get_inverse_matrix(),
+                        light_view_proj_mat2: light_proj_matrix * light_box2.transform.get_inverse_matrix(),
+                        light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
+                        light_dir2: [light_dir2.x, light_dir2.y, light_dir2.z, 0.0],
+                    };
+                    let static_skeleton = [Mat4x4::<f32>::unit(); SKELETON_SIZE]; //. Non-animated objects (cursor, room, lights) are all skinned to bone 0, which stays the identity
+                    renderer.render_stage(
+                        default_stage,
+                        render_stage_uniform,
+                        animated_objects
+                            .iter()
+                            .map(|AnimatedObject { object, animation_handler: _ }| object.meshi)
+                            .chain([cube_meshi, room_box.meshi, light_box.meshi, light_box2.meshi])
+                            .collect(),
+                        animated_objects
+                            .iter()
+                            .enumerate()
+                            .map(|(i, AnimatedObject { object, animation_handler: _ })| AnimatedObjectUniform { model_mat: object.transform.get_matrix(), skeleton: skeletons[i], is_light: 0 })
+                            .chain([
+                                AnimatedObjectUniform {
+                                    model_mat: Transform { position: (camera_transform.position + ray_dir), rotation: Quaternion::<f32>::identity(), scale: Vec3::one() * 0.001 }.get_matrix(),
+                                    skeleton: static_skeleton,
+                                    is_light: 0,
+                                },
+                                AnimatedObjectUniform { model_mat: room_box.transform.get_matrix(), skeleton: static_skeleton, is_light: 0 },
+                                AnimatedObjectUniform { model_mat: light_box.transform.get_matrix(), skeleton: static_skeleton, is_light: 1 },
+                                AnimatedObjectUniform { model_mat: light_box2.transform.get_matrix(), skeleton: static_skeleton, is_light: 1 },
+                            ])
                             .collect(),
                     );
                     // TODO[api]: As it stands now, I can't legally toggle the last layer naively. The second last stage has to leave the attachment in COLOR_ATTACHMENT_OPTIMAL for the lats stage, and the last stage then transitions it to PRESENT_SRC_KHR.
@@ -1126,12 +1343,12 @@ unsafe fn umain() {
                     if wireframe {
                         renderer.render_stage(
                             debug_stage,
-                            RenderStageUniform { view_mat: camera_transform.get_inverse_matrix(), proj_mat, light_dir, ambient_light: 0.0 },
+                            render_stage_uniform,
                             animated_objects.iter().map(|x| x.object.meshi).collect(),
                             animated_objects
                                 .iter()
                                 .enumerate()
-                                .map(|(i, AnimatedObject { object, animation_handler: _ })| AnimatedObjectUniform { model_mat: object.transform.get_matrix(), skeleton: skeletons[i] })
+                                .map(|(i, AnimatedObject { object, animation_handler: _ })| AnimatedObjectUniform { model_mat: object.transform.get_matrix(), skeleton: skeletons[i], is_light: 0 })
                                 .collect(),
                         );
                     }
