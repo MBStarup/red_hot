@@ -378,6 +378,93 @@ fn screen_to_direction((x, y): (f32, f32), camera_transform: &Transform<f32>, in
     (cursor_in_viewspace).normalize()
 }
 
+//# Components & systems
+
+//. One animation and the speed it moves at
+#[derive(Clone, Copy)]
+struct Gait {
+    animation: u8,
+    speed: f32,
+}
+
+//. Splits the number line at the cut points, one value per partition
+struct PartitionMap<T> {
+    first: T,            //. Everything below the first cut
+    cuts: Vec<(f32, T)>, //. Each value applies from its cut up to the next one
+}
+
+impl<T> PartitionMap<T> {
+    fn new(first: T, cuts: Vec<(f32, T)>) -> Self {
+        assert!(cuts.windows(2).all(|w| w[0].0 < w[1].0), "cuts must be strictly ascending");
+        PartitionMap { first, cuts }
+    }
+
+    fn get(&self, x: f32) -> &T {
+        match self.cuts.partition_point(|(cut, _)| *cut <= x) {
+            0 => &self.first,
+            i => &self.cuts[i - 1].1,
+        }
+    }
+}
+
+struct RandomWalk {
+    heading: f32,              //. Radians around the world Y axis, direction is (sin, 0, cos)
+    gaits: PartitionMap<Gait>, //. Partitions of a random roll in [0, 1)
+    gait: Gait,
+    half_extent: f32, //. Walk box is [-half_extent, half_extent] on x and z (y is up in this world)
+    retarget_in: f32, //. Seconds until it picks a new heading/gait
+}
+
+impl RandomWalk {
+    fn new(gaits: PartitionMap<Gait>, half_extent: f32, rng: &mut rand::rngs::StdRng) -> Self {
+        let mut walk = RandomWalk { heading: rng.random_range(0.0..TAU), gait: gaits.first, gaits, half_extent, retarget_in: 0.0 };
+        walk.retarget(rng);
+        walk
+    }
+
+    fn retarget(&mut self, rng: &mut rand::rngs::StdRng) {
+        self.heading += rng.random_range(-PI / 2.0..PI / 2.0);
+        self.gait = *self.gaits.get(rng.random_range(0.0..1.0));
+        self.retarget_in = rng.random_range(1.0..4.0);
+    }
+}
+
+//. System: advances every animation clock
+fn animation_time_system(entities: &mut [AnimatedObject], dt: f32) {
+    for entity in entities {
+        entity.animation_handler.current_anim_time += dt;
+    }
+}
+
+//. System: moves, turns and picks the animation for every entity that has a RandomWalk
+fn random_walk_system(walks: &mut [(usize, RandomWalk)], entities: &mut [AnimatedObject], rng: &mut rand::rngs::StdRng, dt: f32) {
+    for (entity, walk) in walks.iter_mut() {
+        let entity = &mut entities[*entity];
+
+        walk.retarget_in -= dt;
+        if walk.retarget_in <= 0.0 {
+            walk.retarget(rng);
+        }
+
+        let step = walk.gait.speed * dt;
+        let position = &mut entity.object.transform.position;
+        position.x += walk.heading.sin() * step;
+        position.z += walk.heading.cos() * step;
+
+        //. Hit the edge of the box: clamp, then turn back towards the middle (with a bit of jitter)
+        let half_extent = walk.half_extent;
+        if position.x.abs() > half_extent || position.z.abs() > half_extent {
+            position.x = position.x.clamp(-half_extent, half_extent);
+            position.z = position.z.clamp(-half_extent, half_extent);
+            walk.heading = (-position.x).atan2(-position.z) + rng.random_range(-0.5..0.5);
+            walk.retarget_in = rng.random_range(1.0..4.0);
+        }
+
+        entity.object.transform.rotation = Quaternion::from_axis_rotation(Vec3 { x: 0.0, y: 1.0, z: 0.0 }, walk.heading + PI) * Quaternion::from_axis_rotation(Vec3 { x: 1.0, y: 0.0, z: 0.0 }, PI);
+        entity.animation_handler.current_animation = walk.gait.animation;
+    }
+}
+
 #[rustfmt::skip] macro_rules! include_shader { ($path:literal) => { include_bytes!(concat!(env!("OUT_DIR"), "/shaders/", $path)) }; }
 
 fn texture_atlas_letter_coords(c: char) -> (i32, i32) {
@@ -546,7 +633,7 @@ unsafe fn umain() {
             },
         }
 
-        let index_accessor = &gltf_header.accessors[mesh.primitives[0].indices as usize];
+        let index_accessor = &gltf_header.accessors[mesh.primitives[0].indices.unwrap() as usize];
 
         let index_data_bytes = gltf_header.access_buffer(&gltf_buffer, index_accessor);
         let index_data_ptr = index_data_bytes.as_ptr() as *const u16;
@@ -1097,13 +1184,18 @@ unsafe fn umain() {
         }
     }
 
-    let glb_file_paths = [concat!(env!("CARGO_MANIFEST_DIR"), "/assets/Glorp.glb"), concat!(env!("CARGO_MANIFEST_DIR"), "/assets/test.glb")];
+    let glb_file_paths = [
+        concat!(env!("CARGO_MANIFEST_DIR"), "/assets/Glorp.glb"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/assets/test.glb"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fox.glb"),
+    ];
     let asset_man = AssetManager::new(&glb_file_paths);
 
     //# Game?
     let mut rng = rand::rngs::StdRng::seed_from_u64(69);
-    const WORM_COUNT: u32 = 100;
-    let mut animated_objects: Vec<AnimatedObject> = Vec::with_capacity(WORM_COUNT as usize + 1);
+    const WORM_COUNT: u32 = 10;
+    let mut animated_objects: Vec<AnimatedObject> = Vec::with_capacity(WORM_COUNT as usize + 2);
+    let mut random_walks: Vec<(usize, RandomWalk)> = Vec::new(); //. Index into animated_objects, RandomWalk struct to store state
 
     let (glorp_gltf_header, glorp_gltf_buffer) = asset_man.parsed_views.get(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/Glorp.glb")).unwrap();
     let glorp_meshi = renderer.register_mesh(animated_vertex_mesh_from_gltf_data((&glorp_gltf_header, glorp_gltf_buffer))); // TODO: Add these to content management system mayhaps
@@ -1111,7 +1203,7 @@ unsafe fn umain() {
 
     let player = AnimatedObject {
         object: Object {
-            transform: Transform { position: Vec3::<f32> { x: 0.0, y: 0.5, z: 30.0 }, rotation: Quaternion::from_axis_rotation(Vec3 { x: 1.0, y: 0.0, z: 0.0 }.normalize(), PI), scale: Vec3::one() },
+            transform: Transform { position: Vec3::<f32> { x: 0.0, y: -10.5, z: 30.0 }, rotation: Quaternion::from_axis_rotation(Vec3 { x: 1.0, y: 0.0, z: 0.0 }.normalize(), PI), scale: Vec3::one() },
             meshi: glorp_meshi,
         },
         animation_handler: AnimationHandler {
@@ -1122,12 +1214,48 @@ unsafe fn umain() {
             gltf_buffer: *glorp_gltf_buffer,
         },
     };
+    random_walks.push((
+        animated_objects.len(),
+        RandomWalk::new(PartitionMap::new(Gait { animation: 1, speed: 12.0 }, vec![(0.5, Gait { animation: 2, speed: 24.0 })]), 50.0, &mut rng),
+    ));
     animated_objects.push(player);
+
+    let (fox_gltf_header, fox_gltf_buffer) = asset_man.parsed_views.get(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fox.glb")).unwrap();
+    let fox_meshi = renderer.register_mesh(animated_vertex_mesh_from_gltf_data((&fox_gltf_header, fox_gltf_buffer))); // TODO: Add these to content management system mayhaps
+    let fox_animations = animations_from_gltf_data(&fox_gltf_header, fox_gltf_buffer); // TODO: Add these to content management system mayhaps
+
+    let fox = AnimatedObject {
+        object: Object {
+            transform: Transform {
+                position: Vec3::<f32> { x: 0.0, y: 0.5, z: 30.0 },
+                rotation: Quaternion::from_axis_rotation(Vec3 { x: 1.0, y: 0.0, z: 0.0 }.normalize(), PI),
+                scale: Vec3::one() * 0.1,
+            },
+            meshi: fox_meshi,
+        },
+        animation_handler: AnimationHandler {
+            animations: &fox_animations,
+            current_animation: fox_animations.len() as u8 - 1,
+            current_anim_time: 0.0,
+            gltf_header: fox_gltf_header,
+            gltf_buffer: *fox_gltf_buffer,
+        },
+    };
+
+    random_walks.push((
+        animated_objects.len(),
+        RandomWalk::new(PartitionMap::new(Gait { animation: 3, speed: 12.0 }, vec![(0.5, Gait { animation: 1, speed: 24.0 })]), 50.0, &mut rng),
+    ));
+    animated_objects.push(fox);
 
     let (worm_gltf_header, worm_gltf_buffer) = asset_man.parsed_views.get(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/test.glb")).unwrap();
     let worm_meshi = renderer.register_mesh(animated_vertex_mesh_from_gltf_data((&worm_gltf_header, worm_gltf_buffer)));
     let worm_animations = animations_from_gltf_data(&worm_gltf_header, worm_gltf_buffer);
     for _i in 0..WORM_COUNT {
+        random_walks.push((
+            animated_objects.len(),
+            RandomWalk::new(PartitionMap::new(Gait { animation: 0, speed: 0.0 }, vec![(0.9, Gait { animation: 1, speed: 24.0 })]), 50.0, &mut rng),
+        ));
         animated_objects.push(AnimatedObject {
             object: Object {
                 transform: Transform {
@@ -1156,7 +1284,7 @@ unsafe fn umain() {
     let mut dt = 0.01;
     let mut control = 1.0;
     let mut should_close = false;
-    let light_proj_matrix = perspective_matrix(TAU / 4.0, 0.1, 200.0);
+    let light_proj_matrix = perspective_matrix(TAU / 4.0, 0.1, 400.0);
     let cursor_speed = 0.003;
     let mut cursor = (0.0, 0.0);
     let mut dragging = false;
@@ -1175,14 +1303,12 @@ unsafe fn umain() {
     let mut frametime_index = 0;
 
     while !should_close {
-        //. Update the objects
-        for AnimatedObject { object, animation_handler } in &mut animated_objects {
-            animation_handler.current_anim_time += dt * control;
-        }
-
-        light_box.transform.position = Vec3 { x: 50.0 * f32::sin(t * 1.0), y: 50.0 * f32::tan(t * 1.0), z: 50.0 * f32::cos(t * 1.0) };
+        //# Systems
+        animation_time_system(&mut animated_objects, dt * control);
+        random_walk_system(&mut random_walks, &mut animated_objects, &mut rng, dt);
+        light_box.transform.position = Vec3 { x: 50.0 * f32::sin(t), y: -30.0, z: 50.0 * f32::cos(t) };
         light_box.transform.rotation = Quaternion::from_axis_rotation(Vec3 { x: 1.0, y: 1.0, z: 0.0 }.normalize(), 0.01 * dt) * light_box.transform.rotation;
-        light_box2.transform.position = Vec3 { x: 50.0 * f32::sin(PI + t * 1.0), y: 50.0 * f32::tan(PI + t * 1.0), z: 50.0 * f32::cos(PI + t * 1.0) };
+        light_box2.transform.position = Vec3 { x: 50.0 * f32::sin(PI + t), y: -30.0, z: 50.0 * f32::cos(PI + t) };
         light_box2.transform.rotation = Quaternion::from_axis_rotation(Vec3 { x: 1.0, y: 0.0, z: 1.0 }.normalize(), -0.1 * dt) * light_box2.transform.rotation;
 
         let light_dir = Vec3::forward().rotate(light_box.transform.rotation);
@@ -1239,8 +1365,22 @@ unsafe fn umain() {
                             VirtualKeyCode::Key2 => control += 0.3,
                             VirtualKeyCode::H => {},
                             VirtualKeyCode::L => {},
-                            VirtualKeyCode::J => {},
-                            VirtualKeyCode::K => {},
+                            // VirtualKeyCode::J => {
+                            //     let current_anim = animated_objects[fox_i].animation_handler.current_animation;
+                            //     let anims_count = animated_objects[fox_i].animation_handler.animations.len() as u8;
+                            //     let next_anim = current_anim.wrapping_add(1) % anims_count;
+                            //     animated_objects[fox_i].animation_handler.current_animation = next_anim;
+                            //     let anim_name = &animated_objects[fox_i].animation_handler.animations[next_anim as usize].name;
+                            //     println!("Setting animation for obj: {fox_i} to ({next_anim}), {anim_name}");
+                            // },
+                            // VirtualKeyCode::K => {
+                            //     let current_anim = animated_objects[fox_i].animation_handler.current_animation;
+                            //     let anims_count = animated_objects[fox_i].animation_handler.animations.len() as u8;
+                            //     let next_anim = current_anim.wrapping_add(anims_count.wrapping_sub(1)) % anims_count;
+                            //     animated_objects[fox_i].animation_handler.current_animation = next_anim;
+                            //     let anim_name = &animated_objects[fox_i].animation_handler.animations[next_anim as usize].name;
+                            //     println!("Setting animation for obj: {fox_i} to ({next_anim}), {anim_name}");
+                            // },
                             VirtualKeyCode::Z => wireframe = !wireframe,
                             _ => (),
                         }
